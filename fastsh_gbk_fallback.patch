@@ -1,0 +1,173 @@
+diff --git a/src/runner_win.rs b/src/runner_win.rs
+--- a/src/runner_win.rs
++++ b/src/runner_win.rs
+@@ -660,16 +660,81 @@
+ fn compute_wait_ms(deadline: Option<Instant>, now: Instant) -> u32 {
+     match deadline {
+         None => INFINITE,
+         Some(dl) => {
+             if now >= dl {
+                 0
+             } else {
+                 let rem = dl.duration_since(now).as_millis();
+                 rem.max(1).min((u32::MAX - 1) as u128) as u32
+             }
+         }
+     }
+ }
++
++#[link(name = "kernel32")]
++extern "system" {
++    fn GetOEMCP() -> u32;
++    fn GetACP() -> u32;
++    fn MultiByteToWideChar(
++        code_page: u32,
++        dw_flags: u32,
++        lp_multi_byte_str: *const u8,
++        cb_multi_byte: i32,
++        lp_wide_char_str: *mut u16,
++        cch_wide_char: i32,
++    ) -> i32;
++}
++
++/// Decodes command output as UTF-8 first, falling back to the active Windows
++/// OEM/ANSI code page (e.g. CP936/GBK on Simplified Chinese Windows).
++pub fn decode_win_bytes(bytes: &[u8]) -> String {
++    if bytes.is_empty() {
++        return String::new();
++    }
++    if let Ok(s) = std::str::from_utf8(bytes) {
++        return s.to_owned();
++    }
++    let cp = unsafe {
++        let oem = GetOEMCP();
++        if oem != 0 && oem != 65001 {
++            oem
++        } else {
++            GetACP()
++        }
++    };
++    if cp == 0 || cp == 65001 {
++        return String::from_utf8_lossy(bytes).into_owned();
++    }
++    decode_with_code_page(bytes, cp)
++}
++
++fn decode_with_code_page(bytes: &[u8], code_page: u32) -> String {
++    if bytes.is_empty() {
++        return String::new();
++    }
++    let Ok(len) = i32::try_from(bytes.len()) else {
++        return String::from_utf8_lossy(bytes).into_owned();
++    };
++    let needed = unsafe { MultiByteToWideChar(code_page, 0, bytes.as_ptr(), len, null_mut(), 0) };
++    if needed <= 0 {
++        return String::from_utf8_lossy(bytes).into_owned();
++    }
++    let mut wide = vec![0u16; needed as usize];
++    let written = unsafe {
++        MultiByteToWideChar(
++            code_page,
++            0,
++            bytes.as_ptr(),
++            len,
++            wide.as_mut_ptr(),
++            needed,
++        )
++    };
++    if written <= 0 {
++        return String::from_utf8_lossy(bytes).into_owned();
++    }
++    String::from_utf16_lossy(&wide[..written as usize])
++}
+ 
+ #[cfg(test)]
+ mod tests {
+@@ -730,9 +795,18 @@
+     #[test]
+     fn sub_millisecond_deadline_clamps_wait_to_at_least_one_ms() {
+         let now = Instant::now();
+         let sub_ms = now + Duration::from_micros(250);
+         assert_eq!(compute_wait_ms(Some(sub_ms), now), 1);
+         assert_eq!(compute_wait_ms(Some(now), now), 0);
+         assert_eq!(compute_wait_ms(None, now), INFINITE);
+     }
++
++    #[test]
++    fn decode_win_bytes_preserves_utf8_and_decodes_cp936_gbk() {
++        assert_eq!(decode_win_bytes(b""), "");
++        assert_eq!(decode_win_bytes("中文 UTF-8 OK".as_bytes()), "中文 UTF-8 OK");
++        // "中文" in CP936/GBK: 0xD6 0xD0 0xCE 0xC4
++        let gbk = [0xD6u8, 0xD0, 0xCE, 0xC4];
++        assert_eq!(decode_with_code_page(&gbk, 936), "中文");
++    }
+ }
+diff --git a/src/shell.rs b/src/shell.rs
+--- a/src/shell.rs
++++ b/src/shell.rs
+@@ -835,7 +835,15 @@
+             let (stdout_r, stdout_w) = pipe();
+             let (stderr_r, stderr_w) = pipe();
+ 
+-            let stdout_handle = stdout_r.pipe_to_string_handle();
+-            let stderr_handle = stderr_r.pipe_to_string_handle();
++            let stdout_handle = tokio::task::spawn_blocking(move || {
++                let mut buf = Vec::new();
++                let _ = stdout_r.pipe_to(&mut buf);
++                runner_win::decode_win_bytes(&buf)
++            });
++            let stderr_handle = tokio::task::spawn_blocking(move || {
++                let mut buf = Vec::new();
++                let _ = stderr_r.pipe_to(&mut buf);
++                runner_win::decode_win_bytes(&buf)
++            });
+ 
+             let exec_fut = execute_with_pipes(list, state, stdin, stdout_w, stderr_w);
+@@ -2595,9 +2603,9 @@
+         let out_bytes = t_out.join().unwrap_or_default();
+         let err_bytes = t_err.join().unwrap_or_default();
+         (
+             code,
+-            String::from_utf8_lossy(&out_bytes).into_owned(),
+-            String::from_utf8_lossy(&err_bytes).into_owned(),
++            runner_win::decode_win_bytes(&out_bytes),
++            runner_win::decode_win_bytes(&err_bytes),
+         )
+     })
+ }
+@@ -2775,8 +2783,8 @@
+     ) {
+         Ok(ext) => (
+             ext.exit_code,
+-            String::from_utf8_lossy(&ext.stdout).into_owned(),
+-            String::from_utf8_lossy(&ext.stderr).into_owned(),
++            runner_win::decode_win_bytes(&ext.stdout),
++            runner_win::decode_win_bytes(&ext.stderr),
+             true,
+         ),
+         Err(msg) => (1, String::new(), format!("{msg}\n"), true),
+diff --git a/src/session.rs b/src/session.rs
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -68,19 +68,19 @@
+     fn snapshot_string(&self) -> String {
+         if self.buf.is_empty() {
+             return String::new();
+         }
+         let mut bytes = Vec::with_capacity(self.buf.len());
+         let (a, b) = self.buf.as_slices();
+         bytes.extend_from_slice(a);
+         bytes.extend_from_slice(b);
+-        String::from_utf8_lossy(&bytes).into_owned()
++        runner_win::decode_win_bytes(&bytes)
+     }
+ 
+     fn drain_string(&mut self) -> String {
+         if self.buf.is_empty() {
+             return String::new();
+         }
+         let bytes: Vec<u8> = self.buf.drain(..).collect();
+-        String::from_utf8_lossy(&bytes).into_owned()
++        runner_win::decode_win_bytes(&bytes)
+     }
+ }

@@ -1051,6 +1051,71 @@ fn compute_wait_ms(deadline: Option<Instant>, now: Instant) -> u32 {
     }
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetOEMCP() -> u32;
+    fn GetACP() -> u32;
+    fn MultiByteToWideChar(
+        code_page: u32,
+        dw_flags: u32,
+        lp_multi_byte_str: *const u8,
+        cb_multi_byte: i32,
+        lp_wide_char_str: *mut u16,
+        cch_wide_char: i32,
+    ) -> i32;
+}
+
+/// Decodes command output as UTF-8 first, falling back to the active Windows
+/// OEM/ANSI code page (e.g. CP936/GBK on Simplified Chinese Windows).
+pub fn decode_win_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
+    }
+    let cp = unsafe {
+        let oem = GetOEMCP();
+        if oem != 0 && oem != 65001 {
+            oem
+        } else {
+            GetACP()
+        }
+    };
+    if cp == 0 || cp == 65001 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    decode_with_code_page(bytes, cp)
+}
+
+fn decode_with_code_page(bytes: &[u8], code_page: u32) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    let needed = unsafe { MultiByteToWideChar(code_page, 0, bytes.as_ptr(), len, null_mut(), 0) };
+    if needed <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    String::from_utf16_lossy(&wide[..written as usize])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1112,5 +1177,14 @@ mod tests {
         assert_eq!(compute_wait_ms(Some(sub_ms), now), 1);
         assert_eq!(compute_wait_ms(Some(now), now), 0);
         assert_eq!(compute_wait_ms(None, now), INFINITE);
+    }
+
+    #[test]
+    fn decode_win_bytes_preserves_utf8_and_decodes_cp936_gbk() {
+        assert_eq!(decode_win_bytes(b""), "");
+        assert_eq!(decode_win_bytes("中文 UTF-8 OK".as_bytes()), "中文 UTF-8 OK");
+        // "中文" in CP936/GBK: 0xD6 0xD0 0xCE 0xC4
+        let gbk = [0xD6u8, 0xD0, 0xCE, 0xC4];
+        assert_eq!(decode_with_code_page(&gbk, 936), "中文");
     }
 }

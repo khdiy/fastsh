@@ -1737,8 +1737,16 @@ async fn run_command_with_root_env_and_files(
             let (stdout_r, stdout_w) = pipe();
             let (stderr_r, stderr_w) = pipe();
 
-            let stdout_handle = stdout_r.pipe_to_string_handle();
-            let stderr_handle = stderr_r.pipe_to_string_handle();
+            let stdout_handle = tokio::task::spawn_blocking(move || {
+                let mut buf = Vec::new();
+                let _ = stdout_r.pipe_to(&mut buf);
+                runner_win::decode_win_bytes(&buf)
+            });
+            let stderr_handle = tokio::task::spawn_blocking(move || {
+                let mut buf = Vec::new();
+                let _ = stderr_r.pipe_to(&mut buf);
+                runner_win::decode_win_bytes(&buf)
+            });
 
             let exec_fut = execute_with_pipes(list, state, stdin, stdout_w, stderr_w);
             let exit_code = if let Some(ms) = timeout_ms {
@@ -7135,8 +7143,8 @@ where
         let err_bytes = t_err.join().unwrap_or_default();
         (
             code,
-            String::from_utf8_lossy(&out_bytes).into_owned(),
-            String::from_utf8_lossy(&err_bytes).into_owned(),
+            runner_win::decode_win_bytes(&out_bytes),
+            runner_win::decode_win_bytes(&err_bytes),
         )
     })
 }
@@ -7384,8 +7392,8 @@ pub(crate) fn dispatch_subcommand(
     ) {
         Ok(ext) => (
             ext.exit_code,
-            String::from_utf8_lossy(&ext.stdout).into_owned(),
-            String::from_utf8_lossy(&ext.stderr).into_owned(),
+            runner_win::decode_win_bytes(&ext.stdout),
+            runner_win::decode_win_bytes(&ext.stderr),
             true,
         ),
         Err(msg) => (1, String::new(), format!("{msg}\n"), true),

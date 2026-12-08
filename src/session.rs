@@ -77,7 +77,7 @@ impl SessionOutputState {
         let (a, b) = self.buf.as_slices();
         bytes.extend_from_slice(a);
         bytes.extend_from_slice(b);
-        String::from_utf8_lossy(&bytes).into_owned()
+        runner_win::decode_win_bytes(&bytes)
     }
 
     fn drain_string(&mut self) -> String {
@@ -85,7 +85,7 @@ impl SessionOutputState {
             return String::new();
         }
         let bytes: Vec<u8> = self.buf.drain(..).collect();
-        String::from_utf8_lossy(&bytes).into_owned()
+        runner_win::decode_win_bytes(&bytes)
     }
 }
 
